@@ -31,6 +31,9 @@ String WIFI_PASS = "yourpassw0rd";
 // Limited to 31 chars
 #define WIFI_HOSTNAME "ThingPulse-weatherstation-color"
 
+// Password for over-the-air (WiFi) firmware updates with ArduinoOTA. Set your own!
+#define OTA_PASSWORD "change-me"
+
 const int UPDATE_INTERVAL_SECS = 10 * 60; // Update every 10 minutes
 const int SLEEP_INTERVAL_SECS = 0;        // Going to sleep after idle times, set 0 for insomnia
 const boolean HARD_SLEEP = false;         // true go into deepSleep false = turn Back light off

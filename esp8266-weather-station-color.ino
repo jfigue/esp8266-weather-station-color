@@ -30,6 +30,7 @@
 #include "time.h"
 #include <SPI.h>
 #include <ESP8266WiFi.h>
+#include <ArduinoOTA.h>
 
 #include <XPT2046_Touchscreen.h>
 #include "TouchControllerWS.h"
@@ -47,11 +48,10 @@
 #include <OpenWeatherMapCurrent.h>
 #include <OpenWeatherMapForecast.h>
 #include <MiniGrafx.h>
-#include <Carousel.h>
 #include <ILI9341_SPI.h>
 
 #include "ArialRounded.h"
-#include "moonphases.h"
+#include "ArialRoundedLarge.h"
 #include "weathericons.h"
 
 
@@ -78,7 +78,6 @@ ADC_MODE(ADC_VCC);
 
 ILI9341_SPI tft = ILI9341_SPI(TFT_CS, TFT_DC);
 MiniGrafx gfx = MiniGrafx(&tft, BITS_PER_PIXEL, palette);
-Carousel carousel(&gfx, 0, 0, 240, 100);
 
 
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
@@ -98,9 +97,7 @@ void drawTime();
 void drawWifiQuality();
 void drawCurrentWeather();
 void drawForecast();
-void drawForecastDetail(uint16_t x, uint16_t y, uint8_t dayIndex);
 void drawAstronomy();
-char determineMoonIcon();
 void drawCurrentWeatherDetail();
 void drawLabelValue(uint8_t line, String label, String value);
 void drawForecastTable(uint8_t start);
@@ -109,13 +106,11 @@ void drawSeparator(uint16_t y);
 String getTime(time_t *timestamp);
 const char* getMeteoconIconFromProgmem(String iconText);
 const char* getMiniMeteoconIconFromProgmem(String iconText);
-void drawForecast1(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y);
-void drawForecast2(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y);
-void drawForecast3(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y);
 void loadPropertiesFromSpiffs();
 
-FrameCallback frames[] = { drawForecast1, drawForecast2, drawForecast3 };
-int frameCount = 3;
+void setupOTA();
+uint16_t textWidth(const String &text);
+const char *setFittingFont(const String &text, const char *const fonts[], uint8_t count, uint16_t maxWidth);
 
 // how many different screens do we have?
 int screenCount = 5;
@@ -151,6 +146,45 @@ void connectWifi() {
   Serial.println("connected.");
   Serial.printf("Connected, IP address: %s/%s\n", WiFi.localIP().toString().c_str(), WiFi.subnetMask().toString().c_str()); //Get ip and subnet mask
   Serial.printf("Connected, MAC address: %s\n", WiFi.macAddress().c_str());  //Get the local mac address
+}
+
+#ifndef OTA_PASSWORD
+#error "Please define OTA_PASSWORD in settings.h: it protects the over-the-air (WiFi) firmware updates"
+#endif
+
+// Over-the-air updates: the device shows up as network port "<WIFI_HOSTNAME>" in the
+// Arduino IDE (or use espota.py with its IP address).
+void setupOTA() {
+  ArduinoOTA.setHostname(WIFI_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    timerPress = millis();          // reset the sleep timer...
+    digitalWrite(TFT_LED, HIGH);    // ...and turn the backlight on if the soft sleep mode had turned it off
+    if (ArduinoOTA.getCommand() == U_FS) {
+      SPIFFS.end();
+    }
+    Serial.println("OTA update started");
+    drawProgress(0, "Updating firmware...");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    static uint8_t lastPercentage = 255;
+    uint8_t percentage = total ? (uint32_t) progress * 100 / total : 0;
+    if (percentage != lastPercentage) {
+      lastPercentage = percentage;
+      drawProgress(percentage, "Updating firmware...");
+    }
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("OTA update finished");
+    drawProgress(100, "Update done, restarting...");
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("OTA error %u\n", error);
+    drawProgress(0, "Update failed (error " + String(error) + ")");
+    delay(3000);
+  });
+  ArduinoOTA.begin();
+  Serial.printf("OTA ready: %s / %s\n", WIFI_HOSTNAME, WiFi.localIP().toString().c_str());
 }
 
 void initTime() {
@@ -246,9 +280,7 @@ void setup() {
   dividerMiddle = gfx.getWidth() / 2;
 
   connectWifi();
-
-  carousel.setFrames(frames, frameCount);
-  carousel.disableAllIndicators();
+  setupOTA();
 
   initTime();
 
@@ -266,6 +298,10 @@ uint8_t currentTouchPoint = 0;
 
 void loop() {
   static bool asleep = false;	//  asleep used to stop screen change after touch for wake-up
+
+  // Served on every pass, also while the soft sleep mode has the backlight off
+  ArduinoOTA.handle();
+
   gfx.fillBuffer(MINI_BLACK);
 
   /* Break up the screen into 4 sections a touch in section:
@@ -287,13 +323,6 @@ void loop() {
       drawTime();
 
       drawWifiQuality();
-      int remainingTimeBudget = carousel.update();
-      if (remainingTimeBudget > 0) {
-        // You can do some work here
-        // Don't do stuff if you are below your
-        // time budget.
-        delay(remainingTimeBudget);
-      }
       drawCurrentWeather();
       drawAstronomy();
     } else if (screen == 1) {
@@ -417,19 +446,60 @@ void drawProgress(uint8_t percentage, String text) {
   gfx.commit();
 }
 
+/*
+ * Main screen layout (240x320), without the forecast carousel and the moon icon:
+ *   y   4 date        ArialRounded 18 (14 if it does not fit)
+ *   y  24 clock       ArialRounded 48
+ *   y  92 weather icon (100x97) + location 24, temperature 42, description 20
+ *   y 204 moon phase  ArialRounded 22
+ *   y 230 "Sun"/"Moon" ArialRounded 24, then two rows of sun/moon data in 20
+ * Texts that would not fit their area fall back to the next smaller font.
+ */
+#define FONT_COUNT(list) (sizeof(list) / sizeof(list[0]))
+
+// Width in pixels of a text with the current font. Applies the same UTF-8 -> Latin-1
+// conversion drawString() does (e.g. "°"), without allocating memory.
+uint16_t textWidth(const String &text) {
+  uint16_t width = 0;
+  for (uint16_t i = 0; i < text.length(); i++) {
+    uint8_t c = text[i];
+    if ((c == 0xC2 || c == 0xC3) && (unsigned int) (i + 1) < text.length()) {
+      c = (c == 0xC2) ? (uint8_t) text[i + 1] : (uint8_t) (text[i + 1] | 0xC0);
+      i++;
+    } else if (c >= 0x80) {
+      continue; // drawString() drops other non Latin-1 bytes
+    }
+    width += gfx.getStringWidth((const char *) &c, 1);
+  }
+  return width;
+}
+
+// Selects the largest font of the list in which the text fits into maxWidth (the last one otherwise)
+const char *setFittingFont(const String &text, const char *const fonts[], uint8_t count, uint16_t maxWidth) {
+  for (uint8_t i = 0; i < count; i++) {
+    gfx.setFont(fonts[i]);
+    if (textWidth(text) <= maxWidth) {
+      return fonts[i];
+    }
+  }
+  return fonts[count - 1];
+}
+
 // draws the clock
 void drawTime() {
   char time_str[11];
   time_t now = time(nullptr);
   struct tm * timeinfo = localtime(&now);
 
+  static const char *const dateFonts[] = {ArialRoundedMTBold_18, ArialRoundedMTBold_14};
   gfx.setTextAlignment(TEXT_ALIGN_CENTER);
-  gfx.setFont(ArialRoundedMTBold_14);
   gfx.setColor(MINI_WHITE);
   String date = WDAY_NAMES[timeinfo->tm_wday] + " " + MONTH_NAMES[timeinfo->tm_mon] + " " + String(timeinfo->tm_mday) + " " + String(1900 + timeinfo->tm_year);
-  gfx.drawString(120, 6, date);
+  // centered on x=120 and clear of the WiFi indicator (starts at x~200)
+  setFittingFont(date, dateFonts, FONT_COUNT(dateFonts), 160);
+  gfx.drawString(120, 4, date);
 
-  gfx.setFont(ArialRoundedMTBold_36);
+  gfx.setFont(ArialRoundedMTBold_48);
 
   if (IS_STYLE_12HR) {                                                              //12:00
     int hour = (timeinfo->tm_hour + 11) % 12 + 1; // take care of noon and midnight
@@ -446,137 +516,104 @@ void drawTime() {
     }
   }
 
-  gfx.drawString(120, 20, time_str);
+  gfx.drawString(120, 24, time_str);
 
-  gfx.setTextAlignment(TEXT_ALIGN_LEFT);
-  gfx.setFont(ArialMT_Plain_10);
-  gfx.setColor(MINI_BLUE);
   if (IS_STYLE_12HR) {
-    sprintf(time_str, "\n%s", timeinfo->tm_hour >= 12 ? "PM" : "AM");
-    gfx.drawString(195, 27, time_str);
+    // AM/PM right after the clock (its width depends on the format)
+    uint16_t clockWidth = gfx.getStringWidth(time_str, strlen(time_str) - 1);
+    gfx.setTextAlignment(TEXT_ALIGN_LEFT);
+    gfx.setFont(ArialMT_Plain_10);
+    gfx.setColor(MINI_BLUE);
+    gfx.drawString(min(120 + clockWidth / 2 + 2, 224), 34, timeinfo->tm_hour >= 12 ? "PM" : "AM");
   }
 }
 
 // draws current weather information
 void drawCurrentWeather() {
+  // text column to the right of the 100x97 weather icon
+  const uint16_t right = 236;
+  const uint16_t maxWidth = 136;
+  static const char *const locationFonts[] = {ArialRoundedMTBold_24, ArialRoundedMTBold_20, ArialRoundedMTBold_18, ArialRoundedMTBold_14};
+  static const char *const tempFonts[] = {ArialRoundedMTBold_42, ArialRoundedMTBold_36};
+  static const char *const descriptionFonts[] = {ArialRoundedMTBold_20, ArialRoundedMTBold_18, ArialRoundedMTBold_14};
+
   gfx.setTransparentColor(MINI_BLACK);
-  gfx.drawPalettedBitmapFromPgm(0, 55, getMeteoconIconFromProgmem(currentWeather.icon));
+  gfx.drawPalettedBitmapFromPgm(0, 92, getMeteoconIconFromProgmem(currentWeather.icon));
   // Weather Text
 
-  gfx.setFont(ArialRoundedMTBold_14);
+  gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
   gfx.setColor(MINI_BLUE);
-  gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
-  gfx.drawString(220, 65, DISPLAYED_LOCATION_NAME);
-
-  gfx.setFont(ArialRoundedMTBold_36);
-  gfx.setColor(MINI_WHITE);
-  gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
-
-  gfx.drawString(220, 78, String(currentWeather.temp, 1) + (IS_METRIC ? "°C" : "°F"));
-
-  gfx.setFont(ArialRoundedMTBold_14);
-  gfx.setColor(MINI_YELLOW);
-  gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
-  gfx.drawString(220, 118, currentWeather.description);
-}
-
-void drawForecast1(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y) {
-  drawForecastDetail(x + 10, y + 165, 0);
-  drawForecastDetail(x + 95, y + 165, 1);
-  drawForecastDetail(x + 180, y + 165, 2);
-}
-
-void drawForecast2(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y) {
-  drawForecastDetail(x + 10, y + 165, 3);
-  drawForecastDetail(x + 95, y + 165, 4);
-  drawForecastDetail(x + 180, y + 165, 5);
-}
-
-void drawForecast3(MiniGrafx *display, CarouselState* state, int16_t x, int16_t y) {
-  drawForecastDetail(x + 10, y + 165, 6);
-  drawForecastDetail(x + 95, y + 165, 7);
-  drawForecastDetail(x + 180, y + 165, 8);
-}
-
-// helper for the forecast columns
-void drawForecastDetail(uint16_t x, uint16_t y, uint8_t dayIndex) {
-  gfx.setColor(MINI_YELLOW);
-  gfx.setFont(ArialRoundedMTBold_14);
-  gfx.setTextAlignment(TEXT_ALIGN_CENTER);
-  time_t time = forecasts[dayIndex].observationTime;
-  struct tm * timeinfo = localtime (&time);
-    //  Added 24hr / 12hr conversion  // 
-    if(IS_STYLE_12HR){
-    gfx.drawString(x + 25, y - 15, WDAY_NAMES[timeinfo->tm_wday] + " " + String(make12_24(timeinfo->tm_hour)));
-  } else {
-    gfx.drawString(x + 25, y - 15, WDAY_NAMES[timeinfo->tm_wday] + " " + String(timeinfo->tm_hour) + ":00");
-  }
+  setFittingFont(DISPLAYED_LOCATION_NAME, locationFonts, FONT_COUNT(locationFonts), maxWidth);
+  gfx.drawString(right, 92, DISPLAYED_LOCATION_NAME);
 
   gfx.setColor(MINI_WHITE);
-  gfx.drawString(x + 25, y, String(forecasts[dayIndex].temp, 1) + (IS_METRIC ? "°C" : "°F"));
+  String temp = String(currentWeather.temp, 1) + (IS_METRIC ? "°C" : "°F");
+  // the 36px font is 7px lower than the 42px one: keep it vertically centered
+  uint16_t tempY = setFittingFont(temp, tempFonts, FONT_COUNT(tempFonts), maxWidth) == ArialRoundedMTBold_42 ? 118 : 121;
+  gfx.drawString(right, tempY, temp);
 
-  gfx.drawPalettedBitmapFromPgm(x, y + 15, getMiniMeteoconIconFromProgmem(forecasts[dayIndex].icon));
-  gfx.setColor(MINI_BLUE);
-  gfx.drawString(x + 25, y + 60, String(forecasts[dayIndex].rain, 1) + (IS_METRIC ? "mm" : "in"));
+  gfx.setColor(MINI_YELLOW);
+  setFittingFont(currentWeather.description, descriptionFonts, FONT_COUNT(descriptionFonts), maxWidth);
+  gfx.drawString(right, 172, currentWeather.description);
 }
 
-// draw moonphase, sunrise/set and moonrise/set
+// draw moonphase name, sunrise/set and moon age/illumination
 void drawAstronomy() {
+  static const char *const phaseFonts[] = {ArialRoundedMTBold_22, ArialRoundedMTBold_20, ArialRoundedMTBold_18, ArialRoundedMTBold_14};
+  static const char *const rowFonts[] = {ArialRoundedMTBold_20, ArialRoundedMTBold_18, ArialRoundedMTBold_14};
+  const uint16_t left = 4, right = 236;
+  const uint16_t headerY = 230;
+  const uint16_t row1Y = 261, row2Y = 287;
 
-  gfx.setFont(MoonPhases_Regular_36);
-  gfx.setColor(MINI_WHITE);
-  gfx.setTextAlignment(TEXT_ALIGN_CENTER);
-  // gfx.drawString(120, 275, String((char) (97 + (moonData.illumination * 26))));
-  gfx.drawString(120, 275, String(determineMoonIcon()));
-
-  gfx.setColor(MINI_WHITE);
-  gfx.setFont(ArialRoundedMTBold_14);
-  gfx.setTextAlignment(TEXT_ALIGN_CENTER);
   gfx.setColor(MINI_YELLOW);
-  gfx.drawString(120, 250, MOON_PHASES[moonData.phase.index]);
+  gfx.setTextAlignment(TEXT_ALIGN_CENTER);
+  setFittingFont(MOON_PHASES[moonData.phase.index], phaseFonts, FONT_COUNT(phaseFonts), 232);
+  gfx.drawString(120, 204, MOON_PHASES[moonData.phase.index]);
 
+  gfx.setFont(ArialRoundedMTBold_24);
   gfx.setTextAlignment(TEXT_ALIGN_LEFT);
-  gfx.setColor(MINI_YELLOW);
-  gfx.drawString(5, 250, SUN_MOON_TEXT[0]);
-  gfx.setColor(MINI_WHITE);
+  gfx.drawString(left, headerY, SUN_MOON_TEXT[0]);
+  gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
+  gfx.drawString(right, headerY, SUN_MOON_TEXT[3]);
+
   time_t time = currentWeather.sunrise;
-  gfx.drawString(5, 276, SUN_MOON_TEXT[1] + ":");
-  gfx.drawString(45, 276, getTime(&time));
+  String sunrise = getTime(&time);
   time = currentWeather.sunset;
-  gfx.drawString(5, 291, SUN_MOON_TEXT[2] + ":");
-  gfx.drawString(45, 291, getTime(&time));
+  String sunset = getTime(&time);
+  String age = String(moonData.age, 1) + "d";
+  String illumination = String(moonData.illumination * 100, 0) + "%";
+  String riseLabel = SUN_MOON_TEXT[1] + ":";
+  String setLabel = SUN_MOON_TEXT[2] + ":";
+  String ageLabel = SUN_MOON_TEXT[4] + ":";
+  String illumLabel = SUN_MOON_TEXT[5] + ":";
+
+  // Two columns: sun data left aligned, moon data right aligned. Use the largest
+  // font for which both columns stay at least 8px apart.
+  uint16_t valueX = 0, labelRightX = 0;
+  for (uint8_t i = 0; i < FONT_COUNT(rowFonts); i++) {
+    gfx.setFont(rowFonts[i]);
+    uint16_t space = textWidth(" ");
+    valueX = left + max(textWidth(riseLabel), textWidth(setLabel)) + space;
+    labelRightX = right - max(textWidth(age), textWidth(illumination)) - space;
+    uint16_t leftEnd = valueX + max(textWidth(sunrise), textWidth(sunset));
+    uint16_t rightStart = labelRightX - max(textWidth(ageLabel), textWidth(illumLabel));
+    if (leftEnd + 8 <= rightStart) {
+      break;
+    }
+  }
+
+  gfx.setColor(MINI_WHITE);
+  gfx.setTextAlignment(TEXT_ALIGN_LEFT);
+  gfx.drawString(left, row1Y, riseLabel);
+  gfx.drawString(valueX, row1Y, sunrise);
+  gfx.drawString(left, row2Y, setLabel);
+  gfx.drawString(valueX, row2Y, sunset);
 
   gfx.setTextAlignment(TEXT_ALIGN_RIGHT);
-  gfx.setColor(MINI_YELLOW);
-  gfx.drawString(235, 250, SUN_MOON_TEXT[3]);
-  gfx.setColor(MINI_WHITE);
-
-  float lunarMonth = 29.53;
-  // approximate moon age
-  gfx.drawString(190, 276, SUN_MOON_TEXT[4] + ":");
-  gfx.drawString(235, 276, String(moonData.age, 1) + "d");
-  gfx.drawString(190, 291, SUN_MOON_TEXT[5] + ":");
-  gfx.drawString(235, 291, String(moonData.illumination * 100, 0) + "%");
-}
-
-// The Moon Phases font has 26 icons for gradiations, 1 full icon, and 1 empty icon: https://www.dafont.com/moon-phases.font
-// All of them are an approximation. 
-// Depending on date and location they would have to be rotated left or right by a varying degree.
-// GOTCHA  I: as we use white to display the moon icon, what is black on that font page (link above) will effectively be rendered white!
-// GOTCHA II: illumination in the range {0,1} will with near certainty never be exactly 0 or 1; rounding is, therefore, essential to ever get full/new moon!
-char determineMoonIcon() {
-  char moonIcon;
-  // index in range of 0..14
-  char index = round(moonData.illumination * 14);
-//  Serial.printf("Moon illumination: %f -> moon icon index: %d\n", moonData.illumination, index);
-  if (moonData.phase.index > 4) {
-    // waning (4 = full moon)
-    moonIcon = currentWeather.lat > 0 ? MOON_ICONS_NORTH_WANING[index] : MOON_ICONS_SOUTH_WANING[index];
-  } else {
-    // waxing
-    moonIcon = currentWeather.lat > 0 ? MOON_ICONS_NORTH_WAXING[index] : MOON_ICONS_SOUTH_WAXING[index];
-  }
-  return moonIcon;
+  gfx.drawString(labelRightX, row1Y, ageLabel);
+  gfx.drawString(right, row1Y, age);
+  gfx.drawString(labelRightX, row2Y, illumLabel);
+  gfx.drawString(right, row2Y, illumination);
 }
 
 void drawCurrentWeatherDetail() {
